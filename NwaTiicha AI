@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NwaTịịcha AI</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        const apiKey = ""; // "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"; Canvas provides it at runtime
+
+        let db, auth, userId = null;
+
+        // Firebase Initialization and Authentication
+        if (firebaseConfig) {
+            setLogLevel('Debug');
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            onAuthStateChanged(auth, async (user) => {
+                const authStatus = document.getElementById('auth-status');
+                if (user) {
+                    userId = user.uid;
+                    authStatus.textContent = `User ID: ${userId} (Authenticated)`;
+                } else {
+                    // Sign in anonymously if no token is available
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                    } catch (error) {
+                        console.error("Firebase Sign-in Failed:", error);
+                        authStatus.textContent = 'Authentication Failed.';
+                    }
+                }
+            });
+        } else {
+            document.getElementById('auth-status').textContent = 'Firebase Config Missing. Running without persistence.';
+        }
+
+        // --- Core Agent Logic and Prompts ---
+
+        const AGENT_MODEL = "gemini-2.5-flash-preview-05-20";
+        
+        // Step 1: The Router/Planner System Instruction
+        // This is the "brain" that decides which specialized tool to call.
+        const ROUTER_SYSTEM_PROMPT = `You are the Instructional Design Agent Router. Your sole task is to analyze the user's request and categorize it to determine the next action. You MUST output a single JSON object.
+        
+        Action categories are:
+        1. 'lesson_plan_generator': For requests about creating a full lesson, unit plan, activity, or assessment structure.
+        2. 'content_differentiator': For requests about adjusting or rewriting existing content (e.g., simplifying a reading level, translating text, providing scaffolds).
+        3. 'general_productivity': For drafting communications (emails, parent notes, goals) or summarizing documents.
+        4. 'unclear': If the request is too vague or outside these core teaching tasks.
+        
+        Your output JSON MUST contain two keys: 'action' (one of the four categories) and 'extracted_prompt' (the cleaned, specific instruction for the chosen tool).`;
+
+        // Step 2: Specialized Tool System Instructions
+        const TOOL_PROMPTS = {
+            'lesson_plan_generator': "You are a master curriculum writer. Your goal is to generate a comprehensive, standards-aligned lesson plan or detailed activity in clear, rich Markdown format. The plan must include: Objective, Materials, Procedure (I Do, We Do, You Do sections), and a Formative Assessment idea. Be thorough and use a conversational, encouraging teacher tone.",
+            'content_differentiator': "You are a content scaffolding specialist. Your task is to take the user's request, identify the original content and the target reading level/modification (e.g., simplified, translated, advanced vocabulary), and output ONLY the modified content, ready for a student to use. Do not add any extra commentary or headers unless the prompt specifically asks for them.",
+            'general_productivity': "You are a professional educational administrator assistant. Draft the requested document (e.g., email, parent note, SMART goal) in a professional, empathetic, and concise tone. Format the output clearly with appropriate salutations and closings."
+        };
+
+        // --- API Helper Functions ---
+
+        async function fetchWithBackoff(url, options, maxRetries = 5) {
+            for (let attempt = 0; attempt < maxRetries; attempt++) {
+                try {
+                    const response = await fetch(url, options);
+                    if (response.ok) {
+                        return response;
+                    } else if (response.status === 429 && attempt < maxRetries - 1) {
+                        const delay = Math.pow(2, attempt) * 1000 + Math.random() * 1000;
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                        continue;
+                    } else {
+                        throw new Error(`API returned status ${response.status}: ${await response.text()}`);
+                    }
+                } catch (error) {
+                    if (attempt === maxRetries - 1) throw error;
+                    const delay = Math.pow(2, attempt) * 1000 + Math.random() * 1000;
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                }
+            }
+        }
+
+        async function callGemini(prompt, systemInstruction, jsonSchema = null, model = AGENT_MODEL, useSearch = true) {
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+            
+            const payload = {
+                contents: [{ parts: [{ text: prompt }] }],
+                systemInstruction: { parts: [{ text: systemInstruction }] },
+                tools: useSearch ? [{ "google_search": {} }] : [],
+                config: {}
+            };
+
+            if (jsonSchema) {
+                payload.config = {
+                    responseMimeType: "application/json",
+                    responseSchema: jsonSchema
+                };
+            }
+
+            const response = await fetchWithBackoff(apiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            const result = await response.json();
+            const text = result.candidates?.[0]?.content?.parts?.[0]?.text;
+
+            if (!text) {
+                const errorDetail = result.error?.message || 'Unknown API error.';
+                throw new Error(`Failed to get text response. Details: ${errorDetail}`);
+            }
+
+            return text;
+        }
+
+        // --- Main Agent Orchestration ---
+
+        window.runAgent = async function() {
+            const prompt = document.getElementById('agent-input').value.trim();
+            const outputDiv = document.getElementById('agent-output');
+            const processDiv = document.getElementById('agent-process');
+
+            if (!prompt) {
+                outputDiv.innerHTML = '<p class="text-red-500">Please enter a task for the Instructional Design Agent.</p>';
+                return;
+            }
+
+            processDiv.innerHTML = `<p class="flex items-center text-sm font-medium text-blue-600">
+                <svg class="animate-spin -ml-1 mr-3 h-5 w-5 text-blue-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                </svg>
+                [IDA]: Analyzing request and routing to the appropriate specialist...
+            </p>`;
+            outputDiv.innerHTML = ''; 
+
+            try {
+                // 1. Routing Step (The Planner)
+                const routerSchema = {
+                    type: "OBJECT",
+                    properties: {
+                        action: { type: "STRING", enum: ["lesson_plan_generator", "content_differentiator", "general_productivity", "unclear"] },
+                        extracted_prompt: { type: "STRING" }
+                    },
+                    required: ["action", "extracted_prompt"]
+                };
+
+                const routerResponse = await callGemini(
+                    prompt,
+                    ROUTER_SYSTEM_PROMPT,
+                    routerSchema,
+                    AGENT_MODEL,
+                    false // Router doesn't need search grounding
+                );
+
+                const route = JSON.parse(routerResponse);
+                const action = route.action;
+                const toolPrompt = route.extracted_prompt;
+
+                processDiv.innerHTML = `<p class="flex items-center text-sm font-medium text-blue-600">
+                    <svg class="animate-spin -ml-1 mr-3 h-5 w-5 text-blue-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    [IDA]: Routed to **${action.replace(/_/g, ' ').toUpperCase()}**. Executing specialized task...
+                </p>`;
+
+                if (action === 'unclear') {
+                    outputDiv.innerHTML = `<div class="bg-yellow-100 p-4 rounded-lg border border-yellow-300">
+                        <h3 class="font-bold text-yellow-800">Request Ambiguous</h3>
+                        <p class="text-yellow-700">The agent couldn't clearly map your request to a specific task. Please be more specific about what you need (e.g., 'Write a lesson plan on X' or 'Simplify this text').</p>
+                    </div>`;
+                    return;
+                }
+
+                // 2. Execution Step (The Specialized Tool)
+                const toolSystemInstruction = TOOL_PROMPTS[action];
+                const toolOutput = await callGemini(
+                    toolPrompt,
+                    toolSystemInstruction,
+                    null,
+                    AGENT_MODEL,
+                    true // Use search grounding for content creation
+                );
+
+                // 3. Display Result
+                processDiv.innerHTML = `<p class="text-sm font-medium text-green-600">[IDA]: Task completed. Displaying output below.</p>`;
+                
+                // Simple markdown conversion for display
+                outputDiv.innerHTML = convertMarkdownToHtml(toolOutput);
+                outputDiv.classList.remove('whitespace-pre-wrap');
+
+
+            } catch (error) {
+                console.error("Agent Execution Error:", error);
+                processDiv.innerHTML = `<p class="text-sm font-medium text-red-600">[IDA]: An error occurred during execution.</p>`;
+                outputDiv.innerHTML = `<div class="bg-red-100 p-4 rounded-lg border border-red-300">
+                    <h3 class="font-bold text-red-800">Error: Could Not Complete Task</h3>
+                    <p class="text-red-700">Details: ${error.message}</p>
+                </div>`;
+            }
+        };
+
+        // Simple Markdown to HTML converter (for displaying the output nicely)
+        function convertMarkdownToHtml(markdown) {
+            let html = markdown
+                .replace(/^### (.*$)/gim, '</h3><h3 class="text-xl font-semibold mt-4 mb-2 text-gray-800">$1')
+                .replace(/^## (.*$)/gim, '</h2><h2 class="text-2xl font-bold mt-6 mb-3 border-b pb-1 text-blue-700">$1')
+                .replace(/^# (.*$)/gim, '</h1><h1 class="text-3xl font-extrabold mt-8 mb-4 text-gray-900">$1')
+                .replace(/\*\*(.*)\*\*/gim, '</strong><strong>$1</strong>')
+                .replace(/\*(.*)\*/gim, '</em><em>$1</em>')
+                .replace(/^- (.*$)/gim, '<li>$1</li>')
+                .replace(/^\d+\. (.*$)/gim, '<li>$1</li>');
+
+            html = html.replace(/(<li>.*<\/li>)/gims, '<ul class="list-disc list-inside ml-5 my-2">$1</ul>');
+            
+            // Handle code blocks (simple display)
+            html = html.replace(/```(.*?)```/gims, (match, p1) => {
+                const content = p1.trim().replace(/^[a-zA-Z]*\s*/, ''); // Remove optional language specifier
+                return `<pre class="bg-gray-100 p-3 my-3 rounded-lg overflow-x-auto text-sm">${content}</pre>`;
+            });
+
+            // Final wrap for paragraphs/leftovers
+            return html.split('\n').map(line => {
+                if (line.trim() && !line.startsWith('<h') && !line.startsWith('<ul') && !line.startsWith('<li') && !line.startsWith('<pre') && !line.startsWith('<strong>') && !line.startsWith('<em>')) {
+                    return `<p class="mb-3 text-gray-700">${line}</p>`;
+                }
+                return line;
+            }).join('');
+        }
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body { font-family: 'Inter', sans-serif; background-color: #f8fafc; }
+        #agent-output p:empty { display: none; }
+        .agent-card {
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+        }
+    </style>
+</head>
+<body class="p-4 sm:p-8 min-h-screen">
+
+    <div class="max-w-4xl mx-auto">
+        <header class="mb-8">
+            <h1 class="text-4xl font-extrabold text-gray-900 mb-2 flex items-center">
+                <span class="mr-3 p-2 bg-indigo-600 rounded-full text-white">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-graduation-cap"><path d="M21.42 10.98V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7.02c0-1.1.9-2 2-2h14.42c1.1 0 2 .9 2 2Z"/><path d="M3 5.46V10c0 1.1.9 2 2 2h14.42a2 2 0 0 0 2-2V5.46"/><path d="M8 10V3"/><path d="M16 10V3"/><path d="M5 10c.84-.71 2.21-1.72 4.29-2.22l-.12 1.44"/><path d="M19 10c-.84-.71-2.21-1.72-4.29-2.22l.12 1.44"/></svg>
+                </span>
+                Instructional Design Agent (IDA)
+            </h1>
+            <p class="text-gray-600" id="auth-status">Initializing Firebase and User Auth...</p>
+        </header>
+
+        <!-- Input Section -->
+        <section class="mb-8 p-6 bg-white rounded-xl agent-card border border-indigo-100">
+            <h2 class="text-2xl font-semibold mb-4 text-indigo-700">What task can I complete for you?</h2>
+            
+            <textarea 
+                id="agent-input" 
+                rows="4" 
+                class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 transition duration-150 ease-in-out"
+                placeholder="Example: Write a 10th grade lesson plan on 'To Kill a Mockingbird' focusing on theme, and simplify the introduction for a 7th grade reading level."
+            ></textarea>
+            
+            <button 
+                onclick="runAgent()" 
+                id="run-button"
+                class="mt-4 w-full sm:w-auto px-6 py-3 bg-indigo-600 text-white font-bold text-lg rounded-xl hover:bg-indigo-700 transition duration-150 ease-in-out transform hover:scale-[1.01] shadow-lg shadow-indigo-200"
+            >
+                Run Agentic Task
+            </button>
+
+            <div id="agent-process" class="mt-4 p-3 rounded-lg bg-gray-50">
+                <p class="text-sm font-medium text-gray-500">Awaiting task input...</p>
+            </div>
+        </section>
+
+        <!-- Output Section -->
+        <section class="p-6 bg-white rounded-xl agent-card border border-green-100">
+            <h2 class="text-2xl font-semibold mb-4 text-green-700 border-b pb-2">Agent Output</h2>
+            <div 
+                id="agent-output" 
+                class="min-h-[150px] p-4 bg-gray-50 rounded-lg text-gray-800"
+            >
+                <p class="text-gray-500 italic">Results will appear here...</p>
+            </div>
+        </section>
+    </div>
+</body>
+</html>
+
